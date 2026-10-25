@@ -1212,7 +1212,7 @@ class AccountInvoiceImport(models.TransientModel):
 
         A draft created without partner keeps the vendor data (import_partner_data).
         Same invoice number and same vendor VAT number; or, without VAT number on
-        either side, same currency and same non-zero total amount."""
+        both sides, same currency and same non-zero total amount."""
         move_type = is_refund and "in_refund" or "in_invoice"
         candidates = self.env["account.move"].search(
             [
@@ -1235,7 +1235,8 @@ class AccountInvoiceImport(models.TransientModel):
         amount = parsed_inv.get("BT-112")
         for candidate in candidates:
             candidate_vat = clean((candidate.import_partner_data or {}).get("vat"))
-            if seller_vat and candidate_vat:
+            if seller_vat or candidate_vat:
+                # A VAT number on one side only: two different vendors
                 same = seller_vat == candidate_vat
             else:
                 same = bool(
