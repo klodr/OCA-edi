@@ -1144,21 +1144,19 @@ class AccountInvoiceImport(models.TransientModel):
         ]
         if import_config["invoice_type"] == "in":
             commercial_partner = import_config.get("partner")
-            # I think we should also raise an error when the same invoice
-            # is imported twice and no partner matched
-            # I know that different partners can have the same invoice number but
-            # you should have just a few draft invoices without partner and,
-            # among those few draft invoices without partner, the probability
-            # that there are 2 invoices from different suppliers with the same
-            # invoice number is very low (and we add the invoice date criteria in
-            # the search in this case)
-            # If you don't like this behavior, you can disable it by setting
-            # 'disable_existing_invoice_check_when_no_partner_matched' to True
-            # in import_config
-            if not commercial_partner and import_config.get(
-                "disable_existing_invoice_check_when_no_partner_matched"
-            ):
-                return False
+            # Without matched partner, the vendor data kept on the draft
+            # (import_partner_data) are compared: see
+            # _invoice_already_exists_without_partner().
+            # 'disable_existing_invoice_check_when_no_partner_matched' in
+            # import_config (OCA/edi 18.0) still switches the check off.
+            if not commercial_partner:
+                if import_config.get(
+                    "disable_existing_invoice_check_when_no_partner_matched"
+                ):
+                    return False
+                return self._invoice_already_exists_without_partner(
+                    parsed_inv, import_config, invoice_number, is_refund
+                )
             move_type = is_refund and "in_refund" or "in_invoice"
             domain += [
                 ("move_type", "=", move_type),
@@ -1205,6 +1203,95 @@ class AccountInvoiceImport(models.TransientModel):
             msg = f"No existing invoice found {match_log}"
             self._info_log(import_config, msg)
         return existing_inv
+
+    @api.model
+    def _invoice_already_exists_without_partner(
+        self, parsed_inv, import_config, invoice_number, is_refund
+    ):
+        """Duplicate check for a vendor bill whose vendor is not in the database yet.
+
+        A draft created without partner keeps the vendor data (import_partner_data).
+        Same invoice number and same vendor VAT number; or, without VAT number on
+        either side, same currency and same non-zero total amount."""
+        move_type = is_refund and "in_refund" or "in_invoice"
+        candidates = self.env["account.move"].search(
+            [
+                ("company_id", "=", import_config["company"].id),
+                ("move_type", "=", move_type),
+                ("partner_id", "=", False),
+                ("ref", "=", invoice_number),
+                ("state", "!=", "cancel"),
+            ]
+        )
+        if not candidates:
+            return False
+
+        def clean(vat):
+            return re.sub(r"[^0-9A-Za-z]", "", vat or "").upper()
+
+        partner_dict = self._get_partner_dict(parsed_inv, import_config)
+        seller_vat = clean(partner_dict.get("vat_identifier"))
+        currency = import_config.get("invoice_currency")
+        amount = parsed_inv.get("BT-112")
+        for candidate in candidates:
+            candidate_vat = clean((candidate.import_partner_data or {}).get("vat"))
+            if seller_vat and candidate_vat:
+                same = seller_vat == candidate_vat
+            else:
+                same = bool(
+                    currency
+                    and candidate.currency_id == currency
+                    and amount
+                    and not currency.is_zero(candidate.amount_total)
+                    and not currency.compare_amounts(amount, candidate.amount_total)
+                )
+            if same:
+                self._warning_log(
+                    import_config,
+                    f"Found existing invoice {candidate.display_name} "
+                    f"ID {candidate.id} without partner and with reference "
+                    f"'{invoice_number}'",
+                )
+                import_config["action_warnings"].append(
+                    self.env._(
+                        "Invoice '%(filename)s' already exists in Odoo: %(existing_inv)s.",
+                        filename=import_config.get("filename"),
+                        existing_inv=candidate.display_name,
+                    )
+                )
+                return candidate
+        return False
+
+    @api.model
+    def _file_already_imported(self, attachments, company):
+        """Vendor bill (not cancelled) of the company to which one of these exact
+        files (same checksum) is already attached."""
+        checksums = [att.checksum for att in attachments if att.checksum]
+        if not checksums:
+            return self.env["account.move"]
+        # sudo: the attachments of a bill follow the access rights of the bill,
+        # which are checked below through the search on account.move
+        bill_ids = (
+            self.env["ir.attachment"]
+            .sudo()
+            .search(
+                [
+                    ("checksum", "in", checksums),
+                    ("res_model", "=", "account.move"),
+                    ("res_id", "!=", False),
+                ]
+            )
+            .mapped("res_id")
+        )
+        return self.env["account.move"].search(
+            [
+                ("id", "in", bill_ids),
+                ("company_id", "=", company.id),
+                ("move_type", "in", ("in_invoice", "in_refund")),
+                ("state", "!=", "cancel"),
+            ],
+            limit=1,
+        )
 
     def _process_invoice_already_exists(self, existing_inv, parsed_inv, import_config):
         if import_config.get("if_already_exists") == "raise":
@@ -1659,6 +1746,24 @@ class AccountInvoiceImport(models.TransientModel):
             if import_file["paired_with"]:
                 continue
             import_config = import_file["import_config"]
+            # The same file (or one of its paired files) is already attached to a
+            # vendor bill: report it, don't create a second draft
+            existing_inv = self._file_already_imported(
+                import_file["attach"]
+                | self.env["ir.attachment"].union(
+                    *[paired["attach"] for paired in import_file["paired_files"]]
+                ),
+                self.company_id,
+            )
+            if existing_inv:
+                action_warnings.append(
+                    self.env._(
+                        "Invoice '%(filename)s' already exists in Odoo: %(existing_inv)s.",
+                        filename=import_file["attach"].name,
+                        existing_inv=existing_inv.display_name,
+                    )
+                )
+                continue
             try:
                 if import_file["error"]:
                     raise import_file["error"]
