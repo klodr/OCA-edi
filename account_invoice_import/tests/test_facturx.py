@@ -3,6 +3,7 @@
 # License AGPL-3.0 or later (http://www.gnu.org/licenses/agpl.html).
 
 
+import re
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -356,3 +357,61 @@ class TestFacturx(TransactionCase):
         )
         with self.assertRaisesRegex(UserError, "broken.pdf: unreadable or damaged"):
             wiz.import_invoices_button()
+
+    @mute_logger("pypdf._reader")
+    def test_import_batch_same_file_twice(self):
+        """The same file uploaded again is reported, without a second draft."""
+        message, invoices = self._import_batch([self._batch_file("Facture_FR_EN16931.pdf")])
+        self.assertEqual(len(invoices), 1)
+        message, invoices2 = self._import_batch(
+            [
+                self._batch_file("Facture_FR_EN16931.pdf", "again.pdf"),
+                self._batch_file("unknown_invoice.pdf"),
+            ]
+        )
+        self.assertIn("already exists", message)
+        self.assertIn(invoices.display_name, message)
+        self.assertEqual(len(invoices2), 1)
+        self.assertNotEqual(invoices2.ref, invoices.ref)
+
+    @mute_logger("pypdf._reader")
+    def test_import_batch_same_file_twice_in_one_batch(self):
+        message, invoices = self._import_batch(
+            [
+                self._batch_file("Facture_FR_EN16931.pdf", "first.pdf"),
+                self._batch_file("Facture_FR_EN16931.pdf", "second.pdf"),
+            ]
+        )
+        self.assertEqual(len(invoices), 1)
+        self.assertIn("second.pdf", message)
+        self.assertIn("already exists", message)
+
+    @mute_logger("pypdf._reader")
+    def test_import_unknown_vendor_duplicate(self):
+        """Without known vendor, the same invoice (number + VAT number) is a duplicate,
+        whatever the file (XML first, then the Factur-X PDF)."""
+        self.jolie_boutique_partner.active = False
+        message, invoices = self._import_batch(
+            [self._facturx_xml("invoice.xml"), self._batch_file("unknown_invoice.pdf")]
+        )
+        bill = invoices.filtered("ref")
+        self.assertEqual(len(bill), 1)
+        self.assertFalse(bill.partner_id)
+        # The Factur-X PDF is another file than the XML: only the unknown-vendor
+        # check (number + VAT number) can find the bill. Single file: it raises.
+        with self.assertRaisesRegex(UserError, "already exists.*" + re.escape(bill.ref)):
+            self._import_batch([self._batch_file("Facture_FR_EN16931.pdf")])
+
+    @mute_logger("pypdf._reader")
+    def test_import_unknown_vendors_same_number_not_duplicate(self):
+        """Two unknown vendors may use the same invoice number."""
+        self.jolie_boutique_partner.active = False
+        message, invoices = self._import_batch(
+            [self._facturx_xml("invoice.xml"), self._batch_file("unknown_invoice.pdf")]
+        )
+        bill = invoices.filtered("ref")
+        bill.import_partner_data = dict(bill.import_partner_data or {}, vat="FR00000000000")
+        message, invoices2 = self._import_batch(
+            [self._batch_file("Facture_FR_EN16931.pdf"), self._batch_file("unknown_invoice.pdf", "other.pdf")]
+        )
+        self.assertEqual(len(invoices2.filtered(lambda inv: inv.ref == bill.ref)), 1)
