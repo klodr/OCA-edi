@@ -415,3 +415,87 @@ class TestFacturx(TransactionCase):
             [self._batch_file("Facture_FR_EN16931.pdf"), self._batch_file("unknown_invoice.pdf", "other.pdf")]
         )
         self.assertEqual(len(invoices2.filtered(lambda inv: inv.ref == bill.ref)), 1)
+
+    @mute_logger("pypdf._reader")
+    def test_import_same_unreadable_pdf_twice(self):
+        """Only the checksum can find it: the PDF gives an empty draft, no number."""
+        message, invoices = self._import_batch([self._batch_file("unknown_invoice.pdf")])
+        self.assertEqual(len(invoices), 1)
+        self.assertFalse(invoices.ref)
+        with self.assertRaisesRegex(UserError, "already exists"):
+            self._import_batch([self._batch_file("unknown_invoice.pdf", "again.pdf")])
+
+    @mute_logger("pypdf._reader")
+    def test_import_same_unreadable_pdf_twice_in_one_batch(self):
+        message, invoices = self._import_batch(
+            [
+                self._batch_file("unknown_invoice.pdf", "a.pdf"),
+                self._batch_file("unknown_invoice.pdf", "b.pdf"),
+            ]
+        )
+        self.assertEqual(len(invoices), 1)
+        self.assertIn("b.pdf", message)
+        self.assertIn("already exists", message)
+
+    @mute_logger("pypdf._reader")
+    def test_import_paired_file_already_imported(self):
+        """The XML is new, but its paired PDF is already attached to a bill."""
+        self._import_batch([self._batch_file("unknown_invoice.pdf", "FA-2017-0010.pdf")])
+        with self.assertRaisesRegex(UserError, "already exists"):
+            self._import_batch(
+                [
+                    self._facturx_xml("FA-2017-0010.xml"),
+                    self._batch_file("unknown_invoice.pdf", "FA-2017-0010.pdf"),
+                ]
+            )
+
+    @mute_logger("pypdf._reader")
+    def test_import_file_of_cancelled_bill_imported_again(self):
+        message, invoices = self._import_batch([self._batch_file("unknown_invoice.pdf")])
+        invoices.button_cancel()
+        message, invoices2 = self._import_batch(
+            [self._batch_file("unknown_invoice.pdf", "again.pdf")]
+        )
+        self.assertEqual(len(invoices2), 1)
+
+    def test_unknown_vendor_vat_on_one_side_only(self):
+        """VAT number on one side only: two different vendors, never a duplicate;
+        no VAT number at all: same currency and same total."""
+        wiz = self.env["account.invoice.import"]
+        currency = self.company.currency_id
+
+        def bill(vat):
+            return self.env["account.move"].create(
+                {
+                    "move_type": "in_invoice",
+                    "company_id": self.company.id,
+                    "ref": "DUP-VAT-1",
+                    "import_partner_data": {"vat": vat} if vat else {},
+                    "invoice_line_ids": [
+                        Command.create({"name": "Line", "quantity": 1, "price_unit": 100})
+                    ],
+                }
+            )
+
+        def check(seller_vat):
+            parsed = {"BT-1": "DUP-VAT-1", "BT-112": 100.0, "BG-4": {}}
+            if seller_vat:
+                parsed["BG-4"]["vat_identifier"] = seller_vat
+            config = {
+                "company": self.company,
+                "invoice_type": "in",
+                "invoice_currency": currency,
+                "action_warnings": [],
+                "logs": [],
+            }
+            return wiz._invoice_already_exists_without_partner(
+                parsed, config, "DUP-VAT-1", False
+            )
+
+        with_vat = bill("FR11999999998")
+        self.assertFalse(check(False))
+        self.assertEqual(check("FR 11 999 999 998"), with_vat)
+        with_vat.unlink()
+        without_vat = bill(False)
+        self.assertFalse(check("FR11999999998"))
+        self.assertEqual(check(False), without_vat)
