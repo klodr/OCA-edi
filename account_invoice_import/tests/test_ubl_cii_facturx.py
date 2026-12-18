@@ -258,7 +258,7 @@ class TestFacturx(TransactionCase):
             invoices.unlink()
 
     def _batch_file(self, filename, name=None):
-        with file_open("account_invoice_import/tests/pdf/" + filename, "rb") as f:
+        with file_open("account_invoice_import/tests/test_files/" + filename, "rb") as f:
             return {"raw": f.read(), "name": name or filename}
 
     def _facturx_xml(self, name):
