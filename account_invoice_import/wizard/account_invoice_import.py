@@ -1,26 +1,25 @@
 # Copyright 2015-2021 Akretion France (http://www.akretion.com/)
 # Copyright 2020-2021 Therp BV (https://therp.nl)
+# Copyright 2026 Michael Tietz (MT Software) <mtietz@mt-software.de>
 # @author: Alexis de Lattre <alexis.delattre@akretion.com>
 # License AGPL-3.0 or later (https://www.gnu.org/licenses/agpl).
 
 import html
 import logging
 import mimetypes
-import os
-import re
 from collections import defaultdict
 from email.utils import parseaddr
 from io import BytesIO
-from textwrap import shorten
 
 from babel import Locale
 from lxml import etree
 from markupsafe import Markup
 from stdnum.iban import is_valid as iban_is_valid
+from stdnum.vatin import is_valid as vat_is_valid
 
-from odoo import Command, api, fields, models
+from odoo import Command, api, fields, models, tools
 from odoo.exceptions import UserError
-from odoo.tools import config, float_compare, float_is_zero, float_round
+from odoo.tools import config, float_is_zero, float_round
 from odoo.tools.misc import format_amount, formatLang
 
 from odoo.addons.base.models.res_bank import sanitize_account_number
@@ -38,6 +37,7 @@ try:
         get_flavor,
         is_credit_note,
         parse_ubl_cii_xml,
+        untdid4461_to_text_code,
         untdid_get_label,
     )
 except (OSError, ImportError) as err:
@@ -152,7 +152,7 @@ class AccountInvoiceImport(models.TransientModel):
             parsed_inv["BT-109"] = parsed_inv["BT-112"]
 
     @api.model
-    def _prepare_create_invoice_no_partner(self, parsed_inv, import_config, vals):
+    def _prepare_create_invoice_no_partner(self, parsed_inv, import_config, vals):  # noqa: C901
         if import_config.get("email_from"):
             vals["invoice_source_email"] = import_config["email_from"]
         partner_dict = self._get_partner_dict(parsed_inv, import_config)
@@ -232,6 +232,23 @@ class AccountInvoiceImport(models.TransientModel):
                 value = partner_dict.get(partner_dict_key)
                 if value and isinstance(value, str) and hasattr(rpo, odoo_field):
                     partner_data[odoo_field] = value
+            if (
+                import_config["create_bank_account"]
+                and untdid4461_to_text_code(parsed_inv.get("BT-81"))
+                == "credit_transfer"
+                and parsed_inv.get("BT-84")
+            ):
+                sanitized_acc_number = sanitize_account_number(parsed_inv["BT-84"])
+                warning = self._bank_account_creation_warning(
+                    sanitized_acc_number, parsed_inv, import_config
+                )
+                if not warning:
+                    bank_account_vals = {"acc_number": parsed_inv["BT-84"]}
+                    if parsed_inv.get("BT-86"):
+                        bank_id = self._get_bank_from_bic(parsed_inv["BT-86"])
+                        if bank_id:
+                            bank_account_vals["bank_id"] = bank_id
+                    partner_data["bank_ids"] = [bank_account_vals]
             vals["import_partner_data"] = partner_data
 
     @api.model
@@ -285,7 +302,7 @@ class AccountInvoiceImport(models.TransientModel):
         return forced_journal_id
 
     @api.model
-    def _prepare_create_invoice_vals(self, parsed_inv, import_config):
+    def _prepare_create_invoice_vals(self, parsed_inv, import_config):  # noqa: C901
         company = import_config["company"]
         refund = False
         if parsed_inv.get("BT-3"):
@@ -296,10 +313,22 @@ class AccountInvoiceImport(models.TransientModel):
             "invoice_date": parsed_inv.get("BT-2"),
             "invoice_line_ids": [],
             "currency_id": import_config["invoice_currency"].id,
+            "imported": True,
         }
         if import_config["invoice_type"] == "in":
-            vals["move_type"] = refund and "in_refund" or "in_invoice"
-            vals["ref"] = parsed_inv.get("BT-1")
+            vals.update(
+                {
+                    "move_type": refund and "in_refund" or "in_invoice",
+                    "ref": parsed_inv.get("BT-1"),
+                    "import_check_total": parsed_inv["BT-112"],
+                }
+            )
+            # if the module account_invoice_check_total from OCA/account-invoicing
+            # is installed (we now also have our own mecanism for that with the
+            # field import_check_total, but that only applies to imported
+            # invoices, not to manually encoded invoices
+            if hasattr(self.env["account.move"], "check_total"):
+                vals["check_total"] = parsed_inv["BT-112"]
         else:
             vals["move_type"] = refund and "out_refund" or "out_invoice"
             if parsed_inv.get("BT-1"):
@@ -308,16 +337,17 @@ class AccountInvoiceImport(models.TransientModel):
         cpartner = import_config.get("commercial_partner")
         if partner:
             vals["partner_id"] = partner.id
-            wire_transfer_codes = ("30", "42", "52", "58")
             out_pay_method_line = cpartner.property_outbound_payment_method_line_id
             if (
                 parsed_inv.get("BT-81")
-                and parsed_inv["BT-81"] in wire_transfer_codes
+                and untdid4461_to_text_code(parsed_inv["BT-81"]) == "credit_transfer"
                 and parsed_inv.get("BT-84")
                 and vals["move_type"] == "in_invoice"
                 and out_pay_method_line
-                and out_pay_method_line.payment_method_id.unece_code
-                in wire_transfer_codes
+                and untdid4461_to_text_code(
+                    out_pay_method_line.payment_method_id.unece_code
+                )
+                == "credit_transfer"
             ):
                 partner_bank = self._match_bank_account(
                     cpartner,
@@ -344,27 +374,6 @@ class AccountInvoiceImport(models.TransientModel):
                     line_dict, parsed_inv, import_config, vals
                 )
                 vals["invoice_line_ids"].append(Command.create(lvals))
-                if lvals["discount"] is None:
-                    bg27_line = 0
-                    for allowance_dict in line_dict.get("BG-27") or []:
-                        bg27_line += 1
-                        alvals = self._prepare_line_vals_bg27(
-                            bg27_line,
-                            allowance_dict,
-                            parsed_inv,
-                            import_config,
-                            lvals,
-                        )
-                        if alvals["price_unit"]:
-                            vals["invoice_line_ids"].append(Command.create(alvals))
-                bg28_line = 0
-                for charge_dict in line_dict.get("BG-28") or []:
-                    bg28_line += 1
-                    clvals = self._prepare_line_vals_bg28(
-                        bg28_line, charge_dict, parsed_inv, import_config, lvals
-                    )
-                    if clvals["price_unit"]:
-                        vals["invoice_line_ids"].append(Command.create(clvals))
             # BG-20 = global allowances / BG-21 = global charges
             bg20_line = 0
             for allowance_dict in parsed_inv.get("BG-20") or []:
@@ -404,9 +413,6 @@ class AccountInvoiceImport(models.TransientModel):
         else:
             lvals = self._prepare_line_vals_single(parsed_inv, import_config, vals)
             vals["invoice_line_ids"].append(Command.create(lvals))
-        # if module account_invoice_check_total from OCA/account-invoicing is installed
-        # Maybe we should depend on this module... ? Or have the equivalent
-        # that we only "enable" when importing an e-invoice ?
         attachment_ids = []
         for attach_dict in parsed_inv.get("BG-24") or []:
             if attach_dict.get("BT-125") and attach_dict.get("BT-125-2"):
@@ -452,13 +458,22 @@ class AccountInvoiceImport(models.TransientModel):
                 label = self.env._("Notes extracted from the electronic invoice:")
                 narration = f"<p>{label}</p>{narration}"
             vals["narration"] = narration
-        if hasattr(self.env["account.move"], "check_total"):
-            vals["check_total"] = parsed_inv["BT-112"]
         vals["import_warnings"] = self._prepare_import_warnings(import_config)
         if import_config.get("invoice_extra_vals") and isinstance(
             import_config["invoice_extra_vals"], dict
         ):
             vals.update(import_config["invoice_extra_vals"])
+        incoterms_code2id = import_config["speedy"]["incoterms_code2id"]
+        # datas with "EXT-FR-FE-" prefix are not France-specific.
+        # They are going to enter EN16931 soon and then they'll have
+        # they final name BT-xyz (in CII, EXT-FR-FE-185 is also called BT-X-145
+        # and EXT-FR-FE-186 is also called BT-X-564)
+        incoterm_code = (
+            parsed_inv.get("EXT-FR-FE-185") and parsed_inv["EXT-FR-FE-185"].upper()
+        )
+        if incoterm_code and incoterm_code in incoterms_code2id:
+            vals["invoice_incoterm_id"] = incoterms_code2id[incoterm_code]
+            vals["incoterm_location"] = parsed_inv.get("EXT-FR-FE-186")
         return vals
 
     def _prepare_import_warnings(self, import_config):
@@ -514,7 +529,7 @@ class AccountInvoiceImport(models.TransientModel):
             )
         else:
             taxes = import_config.get("taxes")
-        fp = cpartner and cpartner.property_account_position_id or False
+        fp = self._get_fiscal_position(cpartner, import_config)
         if fp and taxes:
             taxes = fp.map_tax(taxes)
         if taxes:
@@ -524,6 +539,15 @@ class AccountInvoiceImport(models.TransientModel):
         else:
             lvals["price_unit"] = parsed_inv.get("BT-109")
         return lvals
+
+    def _get_fiscal_position(self, partner, import_config, partner_shipping=None):
+        """Get the fiscal position with same rules than invoice manual creation"""
+        # :arg partner_shipping: may be inherited
+        return partner and (
+            self.env["account.fiscal.position"]
+            .with_company(import_config["company"])
+            ._get_fiscal_position(partner, partner_shipping)
+        )
 
     @api.model
     def _prepare_line_vals_bg23(
@@ -566,7 +590,7 @@ class AccountInvoiceImport(models.TransientModel):
                 "commercial_partner"
             )  # already has with_company
             if cpartner:
-                fp = cpartner and cpartner.property_account_position_id or False
+                fp = self._get_fiscal_position(cpartner, import_config)
                 if fp:
                     account = fp.map_account(account)
             lvals["account_id"] = account.id
@@ -586,8 +610,39 @@ class AccountInvoiceImport(models.TransientModel):
                 lvals["start_date"] = parsed_inv["BT-73"]
                 lvals["end_date"] = parsed_inv["BT-74"]
 
+    def _prepare_layout_line_vals_bg25(
+        self, line_dict, parsed_inv, import_config, vals
+    ):
+        # datas with "EXT-FR-FE-" prefix are not France-specific.
+        # They are going to enter EN16931 soon and then they'll have
+        # they final name BT-xyz (in CII, EXT-FR-FE-163 is also called BT-X-8)
+        line_type = line_dict.get("EXT-FR-FE-163")
+        assert line_type in ("GROUP", "INFORMATION")
+        line_type2display_type = {
+            "GROUP": "line_section",
+            "INFORMATION": "line_note",
+        }
+        name_list = [line_dict.get("BT-153"), line_dict.get("BT-154")]
+        # set() is useful when BT-153 = BT-154 (seen on real invoices !)
+        name = "\n".join([x for x in set(name_list) if x])
+        lvals = {
+            "import_invoice_line_identifier": line_dict.get("BT-126"),
+            "name": name,
+            "display_type": line_type2display_type[line_type],
+        }
+        self._prepare_line_add_notes(lvals, line_dict, parsed_inv, import_config)
+        return lvals
+
     @api.model
-    def _prepare_line_vals_bg25(self, line_dict, parsed_inv, import_config, vals):
+    def _prepare_line_vals_bg25(self, line_dict, parsed_inv, import_config, vals):  # noqa: C901
+        # datas with "EXT-FR-FE-" prefix are not France-specific.
+        # They are going to enter EN16931 soon and then they'll have
+        # they final name BT-xyz (in CII, EXT-FR-FE-163 is also called BT-X-8)
+        line_type = line_dict.get("EXT-FR-FE-163")
+        if line_type in ("GROUP", "INFORMATION"):
+            return self._prepare_layout_line_vals_bg25(
+                line_dict, parsed_inv, import_config, vals
+            )
         line_ident = line_dict["BT-126"]
         product = self._match_product(line_dict, parsed_inv, import_config)
         if not product and import_config.get("product"):
@@ -599,7 +654,7 @@ class AccountInvoiceImport(models.TransientModel):
                 lambda tax: tax.company_id == import_config["company"]
             )
             # TODO replace by tax_include equivalent ?
-            fp = partner and partner.property_account_position_id or False
+            fp = self._get_fiscal_position(partner, import_config)
             if fp and taxes:
                 taxes = fp.map_tax(taxes)
         else:
@@ -631,26 +686,75 @@ class AccountInvoiceImport(models.TransientModel):
                 uom = product.uom_id
             else:
                 uom = self.env.ref("uom.product_uom_unit")
-        price_unit = line_dict["BT-146"]
-        if line_dict.get("BT-149"):
-            price_unit /= line_dict["BT-149"]
-        # Special treatment for single line-level allowance with a percent
-        discount = None
-        if len(line_dict.get("BG-27", [])) == 1 and line_dict["BG-27"][0].get("rate"):
-            discount = line_dict["BG-27"][0]["rate"]
-            allowance_base = line_dict["BG-27"][0].get("base_amount")
-            if allowance_base:
-                line_base = line_dict["BT-129"] * price_unit
-                if import_config["invoice_currency"].compare_amounts(
-                    allowance_base, line_base
+        total_bg28 = sum([line["amount"] for line in line_dict.get("BG-28", [])])
+        total_bg27 = sum([abs(line["amount"]) for line in line_dict.get("BG-27", [])])
+        bt129 = line_dict["BT-129"]
+        bt149 = line_dict.get("BT-149") or 1
+        bt146 = line_dict["BT-146"]
+        total_bt147 = sum(
+            [line.get("BT-147", 0) for line in line_dict.get("BT-147-00", [])]
+        )
+        formulas_ok = True
+        if import_config["invoice_type"] == "out":
+            bt131 = bt146 * bt129 / bt149 + total_bg28 - total_bg27
+        else:
+            bt131 = line_dict["BT-131"]
+            approx_rounding = import_config["invoice_currency"].rounding * 20
+            if line_dict.get("BT-148"):
+                bt148 = line_dict["BT-148"]
+                theoric_bt146 = bt148 - total_bt147
+                if not float_is_zero(
+                    bt146 - theoric_bt146, precision_rounding=approx_rounding
                 ):
-                    discount = None
+                    formulas_ok = False
+                    msg = (
+                        f"On invoice line {line_ident}, BT-146 ({bt146}) "
+                        f"<> BT-148 ({bt148}) - sum(BT-147) ({total_bt147}). "
+                        f"Falling back to unit price = BT-131 and qty = 1"
+                    )
+                    self._warning_log(import_config, msg)
+            if formulas_ok:
+                theoric_bt131 = bt146 * bt129 / bt149 + total_bg28 - total_bg27
+                if not float_is_zero(
+                    bt131 - theoric_bt131, precision_rounding=approx_rounding
+                ):
+                    formulas_ok = False
+                    msg = (
+                        f"On invoice line {line_ident}, BT-131 ({bt131}) "
+                        f"<> BT-146 ({bt146}) * BT-129 ({bt129}) / BT-149 ({bt149}) "
+                        f"+ sum(BT-141) ({total_bg28}) - sum(BT-136) ({total_bg27}). "
+                        f"Falling back to unit price = BT-131 and qty = 1."
+                    )
+                    self._warning_log(import_config, msg)
+
+        if formulas_ok:
+            quantity = bt129
+            gross_price_unit = line_dict.get("BT-148", bt146) / bt149
+            price_unit = gross_price_unit + total_bg28 / (bt129 or 1)
+            discount = False
+            approx_rounding = import_config["invoice_currency"].rounding * 2
+            if (
+                price_unit
+                and bt129
+                and not float_is_zero(
+                    bt131 - price_unit * bt129, precision_rounding=approx_rounding
+                )
+            ):
+                discount = float_round(
+                    100 * (1 - (bt131 / (price_unit * bt129))),
+                    precision_digits=import_config["speedy"]["discount_prec"],
+                )
+        else:
+            quantity = 1
+            price_unit = bt131
+            discount = False
+
         lvals = {
             "display_type": "product",
             "import_invoice_line_identifier": line_ident,
             "product_id": product and product.id or False,
             "product_uom_id": uom.id,
-            "quantity": line_dict["BT-129"],
+            "quantity": quantity,
             "price_unit": price_unit,
             # TODO add support for tax incl ?
             "discount": discount,
@@ -662,7 +766,78 @@ class AccountInvoiceImport(models.TransientModel):
             lvals["name"] = import_config["label"]
         else:
             name_list = [line_dict.get("BT-153"), line_dict.get("BT-154")]
-            lvals["name"] = "\n".join([x for x in name_list if x])
+            # set() is useful when BT-153 = BT-154 (seen on real invoices !)
+            lvals["name"] = "\n".join([x for x in set(name_list) if x])
+        additional_labels = []
+        for attrib_dict in line_dict.get("BG-32") or []:
+            attrib_name = attrib_dict.get("BT-160")
+            attrib_value = attrib_dict.get("BT-161")
+            if attrib_name and attrib_value:
+                additional_labels.append(
+                    self.env._(
+                        "%(attrib_name)s: %(attrib_value)s",
+                        attrib_name=attrib_name,
+                        attrib_value=attrib_value,
+                    )
+                )
+        if not lvals["product_id"]:
+            if line_dict.get("BT-157"):
+                additional_labels.append(self.env._("Barcode: %s", line_dict["BT-157"]))
+            if line_dict.get("BT-155"):
+                additional_labels.append(
+                    self.env._("Product Code: %s", line_dict["BT-155"])
+                )
+            if line_dict.get("BT-156"):
+                additional_labels.append(
+                    self.env._("Buyer's Product Code: %s", line_dict["BT-156"])
+                )
+        if total_bg28:
+            additional_labels.append(
+                " ".join(
+                    [
+                        self.env._("Price unit w/o extra charges:"),
+                        format_amount(
+                            self.env,
+                            gross_price_unit,
+                            import_config["invoice_currency"],
+                        ),
+                    ]
+                )
+            )
+        if line_dict.get("BT-147-00"):
+            disc_labels = [
+                format_amount(
+                    self.env,
+                    bt147_entry["BT-147"] * -1,
+                    import_config["invoice_currency"],
+                )
+                for bt147_entry in line_dict["BT-147-00"]
+                if bt147_entry.get("BT-147")
+            ]
+            if disc_labels:
+                title = (
+                    len(disc_labels) == 1
+                    and self.env._("Discount:")
+                    or self.env._("Discounts:")
+                )
+                additional_labels.append(" ".join([title, ", ".join(disc_labels)]))
+        for allowance_line in line_dict.get("BG-27") or []:
+            additional_labels.append(
+                self._prepare_label_common_bg27_bg28(
+                    "allowance", allowance_line, parsed_inv, import_config
+                )
+            )
+        for charge_line in line_dict.get("BG-28") or []:
+            additional_labels.append(
+                self._prepare_label_common_bg27_bg28(
+                    "charge", charge_line, parsed_inv, import_config
+                )
+            )
+
+        additional_labels = [label for label in additional_labels if label]
+        if additional_labels:
+            lvals["name"] = "\n".join([lvals["name"], "\n".join(additional_labels)])
+        self._prepare_line_add_notes(lvals, line_dict, parsed_inv, import_config)
         if (
             import_config["start_end_dates_installed"]
             and line_dict.get("BT-134")
@@ -673,99 +848,93 @@ class AccountInvoiceImport(models.TransientModel):
         self._prepare_line_set_global_start_end_dates(lvals, parsed_inv, import_config)
         return lvals
 
-    def _prepare_line_vals_bg27(
-        self, bg27_line, allowance_dict, parsed_inv, import_config, lvals
-    ):
-        allowance_vals = dict(lvals)
-        untdid = "5189"
-        line_ident = f"{lvals['import_invoice_line_identifier']}-BG27-{bg27_line}"
-        allowance_vals.update(
-            {
-                "import_invoice_line_identifier": line_ident,
-                "name": self.env._(
-                    "Allowance on %s", shorten(lvals.get("name", ""), 50)
-                ),
-                "price_unit": allowance_dict["amount"] * -1,
-            }
-        )
-        self._prepare_line_common_bg27_bg28(
-            allowance_dict, untdid, parsed_inv, import_config, allowance_vals
-        )
-        return allowance_vals
+    def _prepare_line_add_notes(self, lvals, line_dict, parsed_inv, import_config):
+        additional_lines = []
+        for note_dict in line_dict.get("BT-127-00") or []:
+            if note_dict.get("BT-127"):
+                note = False
+                # datas with "EXT-FR-FE-" prefix are not France-specific.
+                # They are going to enter EN16931 soon and then they'll have
+                # they final name BT-xyz (in CII, EXT-FR-FE-183 is also called BT-X-10)
+                if note_dict.get("EXT-FR-FE-183"):
+                    note_categ = untdid_get_label("4451", note_dict["EXT-FR-FE-183"])
+                    if note_categ:
+                        note = self.env._(
+                            "Note (%(note_categ)s): %(note_content)s",
+                            note_categ=note_categ,
+                            note_content=note_dict["BT-127"],
+                        )
+                if not note:
+                    note_prefix = self.env._("Note:")
+                    note = f"{note_prefix} {note_dict['BT-127']}"
+                additional_lines.append(note)
+        if additional_lines:
+            lvals["name"] = "\n".join([lvals["name"], "\n".join(additional_lines)])
 
-    def _prepare_line_vals_bg28(
-        self, bg28_line, charge_dict, parsed_inv, import_config, lvals
+    def _prepare_label_common_bg27_bg28(
+        self, line_type, line_dict, parsed_inv, import_config
     ):
-        charge_vals = dict(lvals)  # copies product, account, taxes, ...
-        untdid = "7161"
-        line_ident = f"{lvals['import_invoice_line_identifier']}-BG28-{bg28_line}"
-        charge_vals.update(
-            {
-                "import_invoice_line_identifier": line_ident,
-                "name": self.env._(
-                    "Extra charge on %s", shorten(lvals.get("name", ""), 50)
-                ),
-                "price_unit": charge_dict["amount"],
-            }
-        )
-        self._prepare_line_common_bg27_bg28(
-            charge_dict, untdid, parsed_inv, import_config, charge_vals
-        )
-        return charge_vals
-
-    def _prepare_line_common_bg27_bg28(
-        self, common_dict, untdid, parsed_inv, import_config, common_vals
-    ):
-        name_list = [common_vals["name"]]
-        untdid_5153_code2label = import_config["speedy"]["untdid_5153_code2label"]
-        if common_dict.get("reason"):
-            name_list.append(self.env._("Reason: %s", common_dict["reason"]))
-        if common_dict.get("reason_code"):
-            reason_code_label = untdid_get_label(untdid, common_dict["reason_code"])
-            if reason_code_label:
-                name_list.append(self.env._("Coded reason: %s", reason_code_label))
-            else:
-                name_list.append(
-                    self.env._(
-                        "Unknown reason code '%(code)s' (not in UNTDID %(untdid)s)",
-                        code=common_dict["reason_code"],
-                        untdid=untdid,
-                    )
+        assert line_type in ("allowance", "charge")
+        if not line_dict.get("amount"):
+            return None
+        if line_type == "allowance":
+            title = self.env._("Extra Discount:")
+            untdid = "5189"
+            sign = -1
+        elif line_type == "charge":
+            title = self.env._("Extra Charge:")
+            untdid = "7161"
+            sign = 1
+        if line_dict.get("reason"):
+            reason_label = line_dict["reason"]
+        elif line_dict.get("reason_code"):
+            reason_label = untdid_get_label(untdid, line_dict["reason_code"])
+            if not reason_label:
+                reason_label = self.env._(
+                    "Unknown reason code '%(code)s' (not in UNTDID %(untdid)s)",
+                    code=line_dict["reason_code"],
+                    untdid=untdid,
                 )
-        elif common_dict.get("non_vat_tax_code"):
-            if common_dict["non_vat_tax_code"] in untdid_5153_code2label:
-                name_list.append(
-                    self.env._(
-                        "Reason: Non-VAT Tax '%s'",
-                        untdid_5153_code2label[common_dict["non_vat_tax_code"]],
-                    )
+        elif line_dict.get("non_vat_tax_code"):
+            reason_label = untdid_get_label("5153", line_dict["non_vat_tax_code"])
+            if not reason_label:
+                reason_label = self.env._(
+                    "Non-VAT Tax with code '%s' (not in UNTDID 5153)",
+                    line_dict["non_vat_tax_code"],
                 )
-            else:
-                name_list.append(
-                    self.env._(
-                        "Reason: Non-VAT Tax with code '%s' (not in UNTDID 5153)",
-                        common_dict["non_vat_tax_code"],
-                    )
+        else:  # should never happen
+            reason_label = self.env._("no reason specified")
+        labels = [(title, reason_label)]
+        if line_dict.get("base_amount"):
+            labels.append(
+                (
+                    self.env._("Base:"),
+                    format_amount(
+                        self.env,
+                        line_dict["base_amount"],
+                        import_config["invoice_currency"],
+                    ),
                 )
-        name_last_line = []
-        if common_dict.get("base_amount"):
-            base_fmt = format_amount(
-                self.env, common_dict["base_amount"], import_config["invoice_currency"]
             )
-            name_last_line.append(self.env._("Base: %s", base_fmt))
-        if common_dict.get("rate"):
-            rate_fmt = formatLang(self.env, common_dict["rate"], digits=2)
-            name_last_line.append(self.env._("Rate: %s %%", rate_fmt))
-        if name_last_line:
-            name_list.append(" - ".join(name_last_line))
-
-        common_vals.update(
-            {
-                "quantity": 1,
-                "discount": None,
-                "name": "\n".join(name_list),
-            }
-        )
+        if line_dict.get("rate"):
+            labels.append(
+                (self.env._("Rate:"), f"{formatLang(self.env, line_dict['rate'])} %")
+            )
+        if line_dict.get("amount"):
+            # I added abs() because some non-compliant suppliers set BT-136 as negative
+            # instead of positive
+            labels.append(
+                (
+                    self.env._("Amount:"),
+                    format_amount(
+                        self.env,
+                        abs(line_dict["amount"]) * sign,
+                        import_config["invoice_currency"],
+                    ),
+                )
+            )
+        label = " - ".join([" ".join(list(x)) for x in labels])
+        return label
 
     def _prepare_line_vals_bg20(
         self, line_ident, allowance_dict, parsed_inv, import_config, vals
@@ -965,25 +1134,49 @@ class AccountInvoiceImport(models.TransientModel):
         invoice_number = parsed_inv.get("BT-1")
         if not invoice_number:
             return False
-        is_refund = is_credit_note(parsed_inv)
+        is_refund = False
+        if parsed_inv.get("BT-3"):
+            is_refund = is_credit_note(parsed_inv)
         domain = [
             ("company_id", "=", import_config["company"].id),
         ]
         if import_config["invoice_type"] == "in":
             commercial_partner = import_config.get("partner")
-            if not commercial_partner:
-                return self._invoice_already_exists_without_partner(
-                    parsed_inv, import_config, invoice_number, is_refund
-                )
+            # I think we should also raise an error when the same invoice
+            # is imported twice and no partner matched
+            # I know that different partners can have the same invoice number but
+            # you should have just a few draft invoices without partner and,
+            # among those few draft invoices without partner, the probability
+            # that there are 2 invoices from different suppliers with the same
+            # invoice number is very low (and we add the invoice date criteria in
+            # the search in this case)
+            # If you don't like this behavior, you can disable it by setting
+            # 'disable_existing_invoice_check_when_no_partner_matched' to True
+            # in import_config
+            if not commercial_partner and import_config.get(
+                "disable_existing_invoice_check_when_no_partner_matched"
+            ):
+                return False
             move_type = is_refund and "in_refund" or "in_invoice"
             domain += [
                 ("move_type", "=", move_type),
-                ("commercial_partner_id", "=", commercial_partner.id),
                 ("ref", "=like", invoice_number),
             ]
+            if commercial_partner:
+                domain.append(("commercial_partner_id", "=", commercial_partner.id))
+                partner_name = commercial_partner.display_name
+            else:
+                # to lower the risk of wrong match when partner is not set
+                # I add the invoice_date criteria
+                domain += [
+                    ("commercial_partner_id", "=", False),
+                    ("invoice_date", "=", parsed_inv.get("BT-2")),
+                ]
+                partner_name = "-partner not set-"
+
             match_log = (
                 f"with move type '{move_type}' partner "
-                f"'{commercial_partner.display_name}' and reference '{invoice_number}'"
+                f"'{partner_name}' and reference '{invoice_number}'"
             )
         else:
             move_type = is_refund and "out_refund" or "out_invoice"
@@ -1011,96 +1204,6 @@ class AccountInvoiceImport(models.TransientModel):
             self._info_log(import_config, msg)
         return existing_inv
 
-    @api.model
-    def _invoice_already_exists_without_partner(
-        self, parsed_inv, import_config, invoice_number, is_refund
-    ):
-        """Duplicate check for a vendor bill whose vendor is not in the database yet.
-
-        A draft created without partner keeps the vendor data (import_partner_data).
-        Same invoice number and same vendor VAT number; or, without VAT number on
-        both sides, same currency and same non-zero total amount."""
-        move_type = is_refund and "in_refund" or "in_invoice"
-        candidates = self.env["account.move"].search(
-            [
-                ("company_id", "=", import_config["company"].id),
-                ("move_type", "=", move_type),
-                ("partner_id", "=", False),
-                ("ref", "=", invoice_number),
-                ("state", "!=", "cancel"),
-            ]
-        )
-        if not candidates:
-            return False
-
-        def clean(vat):
-            return re.sub(r"[^0-9A-Za-z]", "", vat or "").upper()
-
-        partner_dict = self._get_partner_dict(parsed_inv, import_config)
-        seller_vat = clean(partner_dict.get("vat_identifier"))
-        currency = import_config.get("invoice_currency")
-        amount = parsed_inv.get("BT-112")
-        for candidate in candidates:
-            candidate_vat = clean((candidate.import_partner_data or {}).get("vat"))
-            if seller_vat or candidate_vat:
-                # A VAT number on one side only: two different vendors
-                same = seller_vat == candidate_vat
-            else:
-                same = bool(
-                    currency
-                    and candidate.currency_id == currency
-                    and amount
-                    and not currency.is_zero(candidate.amount_total)
-                    and not currency.compare_amounts(amount, candidate.amount_total)
-                )
-            if same:
-                self._warning_log(
-                    import_config,
-                    f"Found existing invoice {candidate.display_name} "
-                    f"ID {candidate.id} without partner and with reference "
-                    f"'{invoice_number}'",
-                )
-                import_config["action_warnings"].append(
-                    self.env._(
-                        "Invoice '%(filename)s' already exists in Odoo: %(existing_inv)s.",
-                        filename=import_config.get("filename"),
-                        existing_inv=candidate.display_name,
-                    )
-                )
-                return candidate
-        return False
-
-    @api.model
-    def _file_already_imported(self, attachments, company):
-        """Vendor bill (not cancelled) of the company to which one of these exact
-        files (same checksum) is already attached."""
-        checksums = [att.checksum for att in attachments if att.checksum]
-        if not checksums:
-            return self.env["account.move"]
-        # sudo: the attachments of a bill follow the access rights of the bill,
-        # which are checked below through the search on account.move
-        bill_ids = (
-            self.env["ir.attachment"]
-            .sudo()
-            .search(
-                [
-                    ("checksum", "in", checksums),
-                    ("res_model", "=", "account.move"),
-                    ("res_id", "!=", False),
-                ]
-            )
-            .mapped("res_id")
-        )
-        return self.env["account.move"].search(
-            [
-                ("id", "in", bill_ids),
-                ("company_id", "=", company.id),
-                ("move_type", "in", ("in_invoice", "in_refund")),
-                ("state", "!=", "cancel"),
-            ],
-            limit=1,
-        )
-
     def _process_invoice_already_exists(self, existing_inv, parsed_inv, import_config):
         if import_config.get("if_already_exists") == "raise":
             raise UserError(
@@ -1116,7 +1219,11 @@ class AccountInvoiceImport(models.TransientModel):
                 "invoice_currency"
             ].compare_amounts(parsed_inv["BT-112"], existing_inv.amount_total):
                 import_config["existing_invoice_matched"] = True
-                return existing_inv
+                return (
+                    existing_inv.id
+                    if import_config.get("webservice_mode")
+                    else existing_inv
+                )
             else:
                 raise UserError(
                     self.env._(
@@ -1162,18 +1269,13 @@ class AccountInvoiceImport(models.TransientModel):
             uom.unece_code: uom
             for uom in self.env["uom.uom"].search([("unece_code", "!=", False)])
         }
-        untdid_5153_code2label = {
-            unece["code"]: unece["name"]
-            for unece in self.env["unece.code.list"].search_read(
-                [("type", "=", "tax_type")], ["name", "code"]
-            )
-        }
         incoterms_code2id = {
             inc["code"]: inc["id"]
             for inc in self.env["account.incoterms"]
             .with_context(active_test=False)
             .search_read([], ["code"])
         }
+        disc_prec = self.env["decimal.precision"].precision_get("Discount")
         speedy = {
             "currency_code2id": currency_code2id,
             "country_code2id": country_code2id,
@@ -1181,7 +1283,7 @@ class AccountInvoiceImport(models.TransientModel):
             "incoterms_code2id": incoterms_code2id,
             "installed_langs": installed_langs,
             "uom_unece2rec": uom_unece2rec,
-            "untdid_5153_code2label": untdid_5153_code2label,
+            "discount_prec": disc_prec,
         }
         return speedy
 
@@ -1228,7 +1330,7 @@ class AccountInvoiceImport(models.TransientModel):
     # (sale or purchase tax depend on 'invoice_type')
     # 'speedy: {  # (A)
     #     'currency_code2id': {}, 'country_code2id': {}, 'incoterms_code2id': {},
-    #     'installed_langs': {}, 'uom_unece2rec': {}, 'untdid_5153_code2label': {},
+    #     'installed_langs': {}, 'uom_unece2rec': {},
     #     },
     # 'updated': True,  # technical key just to avoid double processing
     # of _update_import_config()
@@ -1394,152 +1496,6 @@ class AccountInvoiceImport(models.TransientModel):
                 currency = import_config["company"].currency_id
             import_config["invoice_currency"] = currency
 
-    def _parse_import_files(self, speedy):
-        """Parse each file of the wizard on its own, so that an error
-        on one file doesn't prevent the import of the others."""
-        import_files = []
-        for attach in self.invoice_attachment_ids:
-            import_config = {
-                "company": self.company_id,
-                "origin": self.env._("Import of file %s", attach.name),
-                "debug_disable_company_check": self.debug_disable_company_check,
-            }
-            self._update_import_config(import_config, speedy)
-            import_file = {
-                "attach": attach,
-                "import_config": import_config,
-                "parsed_inv": False,
-                "error": False,
-                "paired_with": False,
-                "paired_files": [],
-            }
-            try:
-                with self.env.cr.savepoint():
-                    import_file["parsed_inv"] = self.parse_invoice(
-                        attach.raw, attach.name, import_config
-                    )
-            except Exception as err:
-                import_file["error"] = err
-            import_files.append(import_file)
-        return import_files
-
-    @api.model
-    def _is_xml_filename(self, filename):
-        filetype = mimetypes.guess_type(filename or "")
-        return bool(filetype and filetype[0] in ("application/xml", "text/xml"))
-
-    @api.model
-    def _same_import_seller(self, partner_dict1, partner_dict2):
-        for key in ("vat_identifier", "legal_identifier", "einvoicing_addr"):
-            value1 = re.sub(r"[^0-9A-Za-z]", "", partner_dict1.get(key) or "").upper()
-            value2 = re.sub(r"[^0-9A-Za-z]", "", partner_dict2.get(key) or "").upper()
-            if value1 and value2:
-                return value1 == value2
-        name1 = (partner_dict1.get("name") or "").strip().casefold()
-        return (
-            bool(name1)
-            and name1 == (partner_dict2.get("name") or "").strip().casefold()
-        )
-
-    @api.model
-    def _get_import_file_pairing_score(self, xml_file, pdf_file):
-        """Return how surely pdf_file is the PDF version of the XML invoice
-        of xml_file: 3 = same file name, 2 = same seller, number and total
-        amount once the PDF is read, 1 = invoice number written in the file
-        name of the PDF, 0 = not paired."""
-        xml_name = xml_file["attach"].name or ""
-        pdf_name = pdf_file["attach"].name or ""
-        if (
-            os.path.splitext(xml_name)[0].casefold()
-            == os.path.splitext(pdf_name)[0].casefold()
-        ):
-            return 3
-        xml_inv = xml_file["parsed_inv"]
-        raw_number = (xml_inv.get("BT-1") or "").strip().upper()
-        number = re.sub(r"[^0-9A-Za-z]", "", raw_number)
-        if not number:
-            return 0
-        pdf_inv = pdf_file["parsed_inv"]
-        if pdf_inv:
-            pdf_number = re.sub(r"[^0-9A-Za-z]", "", pdf_inv.get("BT-1") or "")
-            try:
-                same_total = not float_compare(
-                    float(xml_inv.get("BT-112") or 0),
-                    float(pdf_inv.get("BT-112") or 0),
-                    precision_digits=2,
-                )
-            except (TypeError, ValueError):
-                same_total = False
-            if (
-                pdf_number.upper() == number
-                and xml_inv.get("BT-5") == pdf_inv.get("BT-5")
-                and same_total
-                and self._same_import_seller(
-                    self._get_partner_dict(xml_inv, xml_file["import_config"]),
-                    self._get_partner_dict(pdf_inv, pdf_file["import_config"]),
-                )
-            ):
-                return 2
-        # Invoice number written as a whole word in the PDF file name,
-        # e.g. INV0124AA.pdf or Invoice_FA-2017-0010.pdf
-        pdf_stem = os.path.splitext(pdf_name)[0].upper()
-        if re.search(rf"(?<![0-9A-Z]){re.escape(raw_number)}(?![0-9A-Z])", pdf_stem):
-            return 1
-        return 0
-
-    @api.model
-    def _is_pdf_import_file(self, import_file):
-        attach = import_file["attach"]
-        return (
-            mimetypes.guess_type(attach.name or "")[0] == "application/pdf"
-            or (attach.raw or b"")[:5] == b"%PDF-"
-        )
-
-    @api.model
-    def _pair_import_files(self, import_files):
-        """When a PDF and its XML invoice are uploaded together, the XML is
-        imported and the PDF is attached to the invoice as its original.
-        Each PDF goes to the XML with the best score; it stays alone when
-        two XML files share the best score or when it can't be read."""
-        xml_files = [
-            import_file
-            for import_file in import_files
-            if import_file["parsed_inv"]
-            and self._is_xml_filename(import_file["attach"].name)
-        ]
-        for pdf_file in import_files:
-            if (
-                pdf_file in xml_files
-                or pdf_file["error"]
-                or self._is_xml_filename(pdf_file["attach"].name)
-                or not self._is_pdf_import_file(pdf_file)
-            ):
-                continue
-            scores = [
-                (self._get_import_file_pairing_score(xml_file, pdf_file), xml_file)
-                for xml_file in xml_files
-            ]
-            best_score = max([score for score, _xml_file in scores], default=0)
-            best_xml_files = [
-                xml_file for score, xml_file in scores if score and score == best_score
-            ]
-            if len(best_xml_files) == 1:
-                pdf_file["paired_with"] = best_xml_files[0]
-                best_xml_files[0]["paired_files"].append(pdf_file)
-
-    @api.model
-    def _add_paired_file(self, parsed_inv, attach, import_config):
-        attachments = parsed_inv.setdefault("BG-24", [])
-        # Skip only the same content (e.g. the PDF already embedded in the XML):
-        # a different file with the same name is kept
-        if any(attach_dict.get("BT-125") == attach.raw for attach_dict in attachments):
-            return
-        attachments.append({"BT-125": attach.raw, "BT-125-2": attach.name})
-        self._info_log(
-            import_config,
-            f"File {attach.name} attached to the invoice as its PDF version",
-        )
-
     def import_invoices_button(self):
         """Method called by the button of the wizard"""
         self.ensure_one()
@@ -1549,63 +1505,15 @@ class AccountInvoiceImport(models.TransientModel):
         invoice_ids = []
         speedy = self._prepare_speedy()
         action_warnings = []
-        import_files = self._parse_import_files(speedy)
-        self._pair_import_files(import_files)
-        for import_file in import_files:
-            if import_file["paired_with"]:
-                continue
-            import_config = import_file["import_config"]
-            # The same file (or one of its paired files) is already attached to a
-            # vendor bill: report it, don't create a second draft
-            existing_inv = self._file_already_imported(
-                import_file["attach"]
-                | self.env["ir.attachment"].union(
-                    *[paired["attach"] for paired in import_file["paired_files"]]
-                ),
-                self.company_id,
-            )
-            if existing_inv:
-                action_warnings.append(
-                    self.env._(
-                        "Invoice '%(filename)s' already exists in Odoo: %(existing_inv)s.",
-                        filename=import_file["attach"].name,
-                        existing_inv=existing_inv.display_name,
-                    )
-                )
-                continue
-            try:
-                if import_file["error"]:
-                    raise import_file["error"]
-                with self.env.cr.savepoint():
-                    parsed_inv = import_file["parsed_inv"]
-                    for paired_file in import_file["paired_files"]:
-                        self._add_paired_file(
-                            parsed_inv, paired_file["attach"], import_config
-                        )
-                    invoice = self.create_invoice(parsed_inv, import_config)
-            except Exception as err:
-                # In a batch, the faulty file is reported and the others are
-                # imported. A single file raises the error, as before.
-                if isinstance(err, UserError):
-                    if len(import_files) == 1:
-                        raise
-                    error = str(err)
-                else:
-                    logger.exception(
-                        "Failed to import file %s", import_file["attach"].name
-                    )
-                    error = self.env._(
-                        "unreadable or damaged file (%s)", str(err) or repr(err)
-                    )
-                file_msg = self.env._(
-                    "%(filename)s: %(error)s",
-                    filename=import_file["attach"].name,
-                    error=error,
-                )
-                if len(import_files) == 1:
-                    raise UserError(file_msg) from err
-                action_warnings.append(file_msg)
-                continue
+        for attach in self.invoice_attachment_ids:
+            import_config = {
+                "company": self.company_id,
+                "origin": self.env._("Import of file %s", attach.name),
+                "debug_disable_company_check": self.debug_disable_company_check,
+            }
+            self._update_import_config(import_config, speedy)
+            parsed_inv = self.parse_invoice(attach.raw, attach.name, import_config)
+            invoice = self.create_invoice(parsed_inv, import_config)
             if invoice:
                 invoice_ids.append(invoice.id)
             action_warnings += import_config.get("action_warnings")
@@ -1652,10 +1560,6 @@ class AccountInvoiceImport(models.TransientModel):
         return action
 
     def _check_import_company(self, parsed_inv, import_config):
-        if import_config.get("debug_disable_company_check") or self.env.context.get(
-            "edi_skip_company_check"
-        ):
-            return True
         company_dict = self._get_company_dict(parsed_inv, import_config)
         if not company_dict:
             return True
@@ -1665,6 +1569,15 @@ class AccountInvoiceImport(models.TransientModel):
             invoice_vat = (
                 "".join(x for x in raw_vat if not x.isspace()).upper() or False
             )
+            if not vat_is_valid(invoice_vat):
+                msg = (
+                    f"The invoice to import contains VAT number {invoice_vat} "
+                    "which is not valid: Odoo didn't check that the invoice "
+                    "is imported in the right company based on the company's "
+                    "VAT number"
+                )
+                self._warning_log(import_config, msg)
+                return True
             import_company_vat = company.partner_id.vat
             if import_company_vat:
                 if import_company_vat != invoice_vat:
@@ -1720,7 +1633,16 @@ class AccountInvoiceImport(models.TransientModel):
             import_config["commercial_partner"] = commercial_partner
             commercial_partner._commercial_partner_update_import_config(import_config)
         #  self._pre_process_parsed_inv(parsed_inv, import_config)
-        self._check_import_company(parsed_inv, import_config)
+        if not import_config.get(
+            "debug_disable_company_check"
+        ) and not self.env.context.get("edi_skip_company_check"):
+            self._check_import_company(parsed_inv, import_config)
+        else:
+            msg = "Company check has been disabled"
+            if tools.config.get("test_enable"):
+                self._info_log(import_config, msg)
+            else:
+                self._warning_log(import_config, msg)
         existing_inv = self._invoice_already_exists(parsed_inv, import_config)
         if existing_inv:
             return self._process_invoice_already_exists(
@@ -2327,52 +2249,13 @@ class AccountInvoiceImport(models.TransientModel):
             if import_config["create_bank_account"]:
                 bank_id = False
                 bic = parsed_inv.get("BT-86")
-                if bic and len(bic) in (8, 11):
-                    if len(bic) == 8:
-                        alt_bic = f"{bic}XXX"
-                        bank_domain = [("bic", "in", (bic, alt_bic))]
-                    elif len(bic) == 11 and bic.endswith("XXX"):
-                        alt_bic = bic[:8]
-                        bank_domain = [("bic", "in", (bic, alt_bic))]
-                    else:
-                        bank_domain = [("bic", "=", bic)]
-                    bank_ids = list(self.env["res.bank"]._search(bank_domain, limit=1))
-                    bank_id = bank_ids and bank_ids[0] or False
-                country_id2code = import_config["speedy"]["country_id2code"]
-                # for SEPA countries, we don't create bank accounts that are not
-                # IBANs and where the bank account number doesn't start with the
-                # country code
-                sepa_country_group = self.env.ref("base.sepa_zone")
-                sepa_country_codes = [
-                    country_id2code[country.id]
-                    for country in sepa_country_group.country_ids
-                    if country_id2code.get(country.id)
-                ]
-                vendor_country_code = parsed_inv.get("BG-4", {}).get("country_code")
-                if vendor_country_code and vendor_country_code in sepa_country_codes:
-                    if not iban_is_valid(sanitized_acc_number):
-                        import_config["global_warnings"].append(
-                            self.env._(
-                                "Bank account '%(acc_number)s' hasn't been created "
-                                "automatically because the vendor's country is in the "
-                                "SEPA zone and the bank account number is <strong>not "
-                                "a valid IBAN</strong>.",
-                                acc_number=sanitized_acc_number,
-                            )
-                        )
-                        return False
-                    if not sanitized_acc_number.startswith(vendor_country_code):
-                        import_config["global_warnings"].append(
-                            self.env._(
-                                "Bank account '%(acc_number)s' hasn't been created "
-                                "automatically because the vendor's country "
-                                "(%(vendor_country_code)s) is different from the "
-                                "country of the IBAN.",
-                                acc_number=sanitized_acc_number,
-                                vendor_country_code=vendor_country_code,
-                            )
-                        )
-                        return False
+                bank_id = self._get_bank_from_bic(bic)
+                warning = self._bank_account_creation_warning(
+                    sanitized_acc_number, parsed_inv, import_config
+                )
+                if warning:
+                    import_config["global_warnings"].append(warning)
+                    return False
                 vals = {
                     "partner_id": commercial_partner.id,
                     "acc_number": sanitized_acc_number,
@@ -2407,6 +2290,58 @@ class AccountInvoiceImport(models.TransientModel):
                 )
                 return bank_account
         return False
+
+    @api.model
+    def _get_bank_from_bic(self, bic):
+        bank_id = False
+        if bic and len(bic) in (8, 11):
+            if len(bic) == 8:
+                alt_bic = f"{bic}XXX"
+                bank_domain = [("bic", "in", (bic, alt_bic))]
+            elif len(bic) == 11 and bic.endswith("XXX"):
+                alt_bic = bic[:8]
+                bank_domain = [("bic", "in", (bic, alt_bic))]
+            else:
+                bank_domain = [("bic", "=", bic)]
+            bank_ids = list(self.env["res.bank"]._search(bank_domain, limit=1))
+            bank_id = bank_ids and bank_ids[0] or False
+        return bank_id
+
+    @api.model
+    def _bank_account_creation_warning(
+        self, sanitized_acc_number, parsed_inv, import_config
+    ):
+        warning = None
+        country_id2code = import_config["speedy"]["country_id2code"]
+        # for SEPA countries, we don't create bank accounts that are not
+        # IBANs and where the bank account number doesn't start with the
+        # country code
+        sepa_country_group = self.env.ref("base.sepa_zone")
+        sepa_country_codes = [
+            country_id2code[country.id]
+            for country in sepa_country_group.country_ids
+            if country_id2code.get(country.id)
+        ]
+        vendor_country_code = parsed_inv.get("BG-4", {}).get("country_code")
+        if vendor_country_code and vendor_country_code in sepa_country_codes:
+            if not iban_is_valid(sanitized_acc_number):
+                warning = self.env._(
+                    "Bank account '%(acc_number)s' hasn't been created "
+                    "automatically because the vendor's country is in the "
+                    "SEPA zone and the bank account number is <strong>not "
+                    "a valid IBAN</strong>.",
+                    acc_number=sanitized_acc_number,
+                )
+            elif not sanitized_acc_number.startswith(vendor_country_code):
+                warning = self.env._(
+                    "Bank account '%(acc_number)s' hasn't been created "
+                    "automatically because the vendor's country "
+                    "(%(vendor_country_code)s) is different from the "
+                    "country of the IBAN.",
+                    acc_number=sanitized_acc_number,
+                    vendor_country_code=vendor_country_code,
+                )
+        return warning
 
     @api.model
     def _info_log(self, import_config, msg):
